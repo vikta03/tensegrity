@@ -4,7 +4,7 @@ ARCH     ?= native
 CXXFLAGS := -std=c++20 -O3 -DNDEBUG -flto -pthread \
             -DCADENZA_V2_TM -DC4_TM_SAFE \
             -DS1A_BUGFIX -DS1B_CORRHIST -DS1B_V2 \
-            -DCADENZA_ID_NAME='"Tensegrity 4.0"' \
+            -DCADENZA_ID_NAME='"Tensegrity 4.1"' \
             -Isrc
 
 ifeq ($(ARCH),native)

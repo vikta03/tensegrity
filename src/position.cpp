@@ -880,6 +880,31 @@ bool Position::pos_is_ok() const {
     return true;
 }
 
+void Position::clone_into(Position& dst, std::vector<StateInfo>& storage) const {
+    std::vector<const StateInfo*> chain;
+    for (const StateInfo* p = st; p != nullptr; p = p->previous)
+        chain.push_back(p);
+
+    storage.clear();
+    storage.reserve(chain.size());
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        storage.push_back(**it);
+        storage.back().previous = storage.size() > 1 ? &storage[storage.size() - 2] : nullptr;
+    }
+
+    std::memcpy(dst.board, board, sizeof(board));
+    std::memcpy(dst.byTypeBB, byTypeBB, sizeof(byTypeBB));
+    std::memcpy(dst.byColorBB, byColorBB, sizeof(byColorBB));
+    std::memcpy(dst.pieceCount, pieceCount, sizeof(pieceCount));
+    std::memcpy(dst.castlingRightsMask, castlingRightsMask, sizeof(castlingRightsMask));
+    std::memcpy(dst.castlingRookSquare, castlingRookSquare, sizeof(castlingRookSquare));
+    std::memcpy(dst.castlingPath, castlingPath, sizeof(castlingPath));
+    dst.chess960   = chess960;
+    dst.sideToMove = sideToMove;
+    dst.gamePly    = gamePly;
+    dst.st         = storage.empty() ? nullptr : &storage.back();
+}
+
 std::ostream& operator<<(std::ostream& os, const Position& pos) {
     os << "\n +---+---+---+---+---+---+---+---+\n";
     for (Rank r = RANK_8; r >= RANK_1; --r) {

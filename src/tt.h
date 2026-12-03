@@ -1,9 +1,10 @@
-// FORGE v2 — clean single-thread chess engine (GPL-3.0-or-later).
-// tt.h — compact 10-byte transposition table (3 entries per 32-byte cluster).
+// Cadenza 4.1 — Lazy SMP multi-threaded chess engine (GPL-3.0-or-later).
+// tt.h — compact 10-byte lock-free XOR-verified transposition table (3 entries per 32-byte cluster).
 
 #ifndef BORING_TT_H
 #define BORING_TT_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -38,6 +39,28 @@ struct TTEntry {
     bool  is_pv() const { return bool(genBound8 & 0x4); }
     Bound bound() const { return Bound(genBound8 & 0x3); }
 
+    // XOR checksum over all search-critical payload fields (excludes top 5 generation bits
+    // so age refresh never invalidates concurrent readers).
+    static inline uint16_t payload_xor(uint16_t m, int16_t v, int16_t ev, uint8_t d, uint8_t gb) {
+        return uint16_t(m ^ uint16_t(v) ^ uint16_t(ev)
+                        ^ (uint16_t(d) | (uint16_t(gb & 0x07u) << 8)));
+    }
+
+    inline TTEntry load_relaxed() const {
+        TTEntry out;
+        out.key16     = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(key16)).load(std::memory_order_relaxed);
+        out.move16    = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(move16)).load(std::memory_order_relaxed);
+        out.value16   = std::atomic_ref<int16_t>(const_cast<int16_t&>(value16)).load(std::memory_order_relaxed);
+        out.eval16    = std::atomic_ref<int16_t>(const_cast<int16_t&>(eval16)).load(std::memory_order_relaxed);
+        out.depth8    = std::atomic_ref<uint8_t>(const_cast<uint8_t&>(depth8)).load(std::memory_order_relaxed);
+        out.genBound8 = std::atomic_ref<uint8_t>(const_cast<uint8_t&>(genBound8)).load(std::memory_order_relaxed);
+        return out;
+    }
+
+    inline uint16_t decoded_key16() const {
+        return uint16_t(key16 ^ payload_xor(move16, value16, eval16, depth8, genBound8));
+    }
+
     bool save(Key k, Value v, bool pv, Bound b, int d, Move m, Value ev, uint8_t generation);
 };
 
@@ -58,11 +81,15 @@ class TranspositionTable {
     void    new_search() { generation8 += GENERATION_DELTA; }
     uint8_t generation() const { return generation8; }
 
-    TTEntry* probe(Key key, bool& found) const;
+    TTEntry* probe(Key key, bool& found, TTEntry& outData) const;
+    TTEntry* probe(Key key, bool& found) const {
+        TTEntry dummy;
+        return probe(key, found, dummy);
+    }
 
-    void    store_eval(TTEntry* entry, Value eval);
-    bool    save(TTEntry* entry, Key k, Value v, bool pv, Bound b, int d, Move m,
-                 Value ev, uint8_t generation);
+    void store_eval(TTEntry* entry, Value eval);
+    bool save(TTEntry* entry, Key k, Value v, bool pv, Bound b, int d, Move m,
+              Value ev, uint8_t generation);
 
     int  hashfull() const;
     void prefetch(Key key) const;

@@ -201,7 +201,7 @@ void cmd_setoption(std::istringstream& is) {
     } else if (name == "Clear Hash") {
         Search::clear();
     } else if (name == "Threads") {
-        (void) parse_int(1, 1);  // Phase 1 is strictly single-threaded.
+        Search::set_threads(parse_int(1, 256));
     } else if (name == "Move Overhead") {
         Search::MoveOverhead = parse_int(0, 5000);
     } else if (name == "MultiPV") {
@@ -230,15 +230,15 @@ void cmd_setoption(std::istringstream& is) {
 }
 
 #ifndef CADENZA_ID_NAME
-#define CADENZA_ID_NAME "Cadenza 2.5"
+#define CADENZA_ID_NAME "Tensegrity 4.1"
 #endif
 
 void print_uci() {
     std::cout << "id name " << CADENZA_ID_NAME << "\n"
-              << "id author FORGE\n"
+              << "id author Sserwanja Remmy Victor\n"
               << "option name Hash type spin default " << UCI::DEFAULT_HASH_MB
               << " min 1 max 32768\n"
-              << "option name Threads type spin default 1 min 1 max 1\n"
+              << "option name Threads type spin default 1 min 1 max 256\n"
               << "option name Move Overhead type spin default 30 min 0 max 5000\n"
               << "option name MultiPV type spin default 1 min 1 max 256\n"
               << "option name Ponder type check default false\n"

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -30,6 +31,7 @@ namespace boring {
 
 namespace Search {
 
+int               Threads      = 1;
 int               MoveOverhead = 30;
 int               MultiPV      = 1;
 std::atomic<bool> Ponder{false};
@@ -121,7 +123,7 @@ FORGE_ALL_TUNE_PARAMS(FORGE_TUNE_PARAM)
 
 // --------------------------------------------------------------- LMR tables & worker state
 
-struct Worker {
+struct alignas(64) Worker {
     ButterflyHistory    mainHistory;
     PawnHistory         pawnHistory;
     CaptureHistory      captureHistory;
@@ -135,19 +137,22 @@ struct Worker {
     NNUEv2::ActiveStack accum;
 
     std::vector<RootMove> rootMoves;
+    std::vector<RootMove> completedRootMoves;
 
-    uint64_t nodes          = 0;
-    uint64_t evalCount      = 0;
-    int      rootDepth      = 0;
-    int      completedDepth = 0;
-    int      selDepth       = 0;
-    int      pvIdx          = 0;
-    int      nmpMinPly      = 0;
-    Color    rootColor      = WHITE;
-    bool     silent         = false;
-    bool     restrictedRoot = false;
+    int                   threadIdx      = 0;
+    uint64_t              nodes          = 0;
+    std::atomic<uint64_t> atomicNodes{0};
+    uint64_t              evalCount      = 0;
+    int                   rootDepth      = 0;
+    int                   completedDepth = 0;
+    int                   selDepth       = 0;
+    int                   pvIdx          = 0;
+    int                   nmpMinPly      = 0;
+    Color                 rootColor      = WHITE;
+    bool                  silent         = false;
+    bool                  restrictedRoot = false;
 #ifdef C4_OPTIMISM
-    int      optimism[COLOR_NB] = {0, 0};
+    int                   optimism[COLOR_NB] = {0, 0};
 #endif
 
     void clear() {
@@ -161,7 +166,10 @@ struct Worker {
         lowPlyHistory.clear();
 #endif
         sentinelContinuation = PieceToHistory{};
+        rootMoves.clear();
+        completedRootMoves.clear();
         nodes = evalCount = 0;
+        atomicNodes.store(0, std::memory_order_relaxed);
         rootDepth = completedDepth = selDepth = pvIdx = nmpMinPly = 0;
 #ifdef C4_OPTIMISM
         optimism[WHITE] = optimism[BLACK] = 0;
@@ -189,12 +197,55 @@ thread_local EmbedState* g_embed = nullptr;
 #define Stopped (g_embed->stoppedObj)
 #else
 // Scaled by 1024: [0]=quiet, [1]=noisy.
-int         LMR[2][64][64];
-Worker      worker;
-TimeManager Time;
-LimitsType  Limits;
+int                                    LMR[2][64][64];
+std::vector<std::unique_ptr<Worker>>   Workers;
+std::vector<std::thread>               HelperThreads;
+#if defined(__GNUC__) && !defined(_WIN32)
+thread_local __attribute__((tls_model("initial-exec"))) Worker* CurrentWorker = nullptr;
+#else
+thread_local Worker* CurrentWorker = nullptr;
+#endif
+TimeManager                            Time;
+LimitsType                             Limits;
 
 std::atomic<bool> Stopped{false};
+
+#define worker (*CurrentWorker)
+
+void ensure_workers(int count) {
+    count = std::clamp(count, 1, 256);
+    if (int(Workers.size()) != count) {
+        Workers.resize(size_t(count));
+        for (int i = 0; i < count; ++i) {
+            if (!Workers[i]) {
+                Workers[i]            = std::make_unique<Worker>();
+                Workers[i]->threadIdx = i;
+            }
+        }
+    }
+    if (!CurrentWorker)
+        CurrentWorker = Workers[0].get();
+}
+
+uint64_t total_nodes() {
+    uint64_t sum = 0;
+    for (const auto& w : Workers) {
+        if (!w)
+            continue;
+        if (w.get() == CurrentWorker)
+            sum += w->nodes;
+        else
+            sum += w->atomicNodes.load(std::memory_order_relaxed);
+    }
+    return sum;
+}
+
+void join_helpers() {
+    for (auto& th : HelperThreads)
+        if (th.joinable())
+            th.join();
+    HelperThreads.clear();
+}
 #endif
 
 std::atomic<bool>       Running{false};
@@ -230,11 +281,12 @@ inline Value eval_raw(const Position& pos) {
     return v;
 }
 
-inline Value cached_static_eval(const Position& pos, TTEntry* tte) {
-    Value value = tte->eval();
+inline Value cached_static_eval(const Position& pos, TTEntry* tte, const TTEntry& ttData) {
+    Value value = ttData.eval();
     if (value == VALUE_NONE) {
         value = eval_raw(pos);
-        TT.store_eval(tte, value);
+        if (Search::Threads == 1)
+            TT.store_eval(tte, value);
     }
     return value;
 }
@@ -566,10 +618,19 @@ void update_all_stats(const Position&   pos,
 // ------------------------------------------------------ stopping & time
 
 inline void check_time() {
+    worker.atomicNodes.store(worker.nodes, std::memory_order_relaxed);
     if (Stopped.load(std::memory_order_relaxed))
         return;
 
-    if (Limits.nodes && worker.nodes >= Limits.nodes) {
+    if (worker.threadIdx != 0)
+        return;
+
+#ifdef FORGE_EMBED_SPSA
+    const uint64_t nodesNow = worker.nodes;
+#else
+    const uint64_t nodesNow = (Search::Threads > 1) ? total_nodes() : worker.nodes;
+#endif
+    if (Limits.nodes && nodesNow >= Limits.nodes) {
         Stopped.store(true, std::memory_order_relaxed);
         return;
     }
@@ -638,8 +699,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, int depth) {
 
     const Key      posKey  = tt_key(pos);
     bool           ttHit   = false;
-    TTEntry* const tte     = TT.probe(posKey, ttHit);
-    const TTEntry  ttData  = *tte;
+    TTEntry        ttData{};
+    TTEntry* const tte     = TT.probe(posKey, ttHit, ttData);
     const Value    ttValue = ttHit ? value_from_tt(ttData.value(), ss->ply, pos.rule50_count())
                                    : VALUE_NONE;
     const Move     ttMove  = ttHit ? ttData.move() : MOVE_NONE;
@@ -658,7 +719,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, int depth) {
         ss->staticEval = VALUE_NONE;
     } else {
         if (ttHit) {
-            rawStaticEval  = cached_static_eval(pos, tte);
+            rawStaticEval  = cached_static_eval(pos, tte, ttData);
             ss->staticEval = bestValue = corrected_eval(pos, ss, rawStaticEval);
 
             if (pos.rule50_count() < 90 && ttValue != VALUE_NONE
@@ -848,8 +909,8 @@ Value search(Position& pos, Stack* ss, Value alpha, Value beta, int depth, bool 
     // --- 1. Transposition Table Probe ---
     const Key      posKey  = tt_key(pos);
     bool           ttHit   = false;
-    TTEntry* const tte     = TT.probe(posKey, ttHit);
-    const TTEntry  ttData  = *tte;
+    TTEntry        ttData{};
+    TTEntry* const tte     = TT.probe(posKey, ttHit, ttData);
     const Value    ttValue = ttHit ? value_from_tt(ttData.value(), ss->ply, pos.rule50_count())
                                    : VALUE_NONE;
     const Move     ttMove  = rootNode ? worker.rootMoves[worker.pvIdx].pv[0]
@@ -882,7 +943,7 @@ Value search(Position& pos, Stack* ss, Value alpha, Value beta, int depth, bool 
     if (excludedMove) {
         eval = ss->staticEval;
     } else if (ttHit) {
-        rawStaticEval  = cached_static_eval(pos, tte);
+        rawStaticEval  = cached_static_eval(pos, tte, ttData);
         eval = ss->staticEval = corrected_eval(pos, ss, rawStaticEval);
 
         if (!(rootNode && worker.restrictedRoot) && pos.rule50_count() < 90
@@ -1535,19 +1596,80 @@ moves_loop:
 // ------------------------------------------------------ iterative deepening
 
 std::string format_pv_line(const RootMove& rm, int depth, TimePoint elapsed, int pvIdx) {
+#ifdef FORGE_EMBED_SPSA
+    const uint64_t reportedNodes = worker.nodes;
+#else
+    const uint64_t reportedNodes = (Search::Threads > 1) ? total_nodes() : worker.nodes;
+#endif
     std::ostringstream ss;
     ss << "info depth " << depth << " seldepth " << rm.selDepth << " multipv " << (pvIdx + 1)
-       << " score " << UCI::value(rm.uciScore) << " nodes " << worker.nodes << " nps "
-       << (worker.nodes * 1000 / std::max<TimePoint>(elapsed, 1)) << " hashfull " << TT.hashfull()
+       << " score " << UCI::value(rm.uciScore) << " nodes " << reportedNodes << " nps "
+       << (reportedNodes * 1000 / std::max<TimePoint>(elapsed, 1)) << " hashfull " << TT.hashfull()
        << " time " << elapsed << " pv";
     for (Move m : rm.pv)
         ss << ' ' << UCI::move(m);
     return ss.str();
 }
 
+#ifndef FORGE_EMBED_SPSA
+Worker* select_best_worker() {
+    Worker* best = Workers[0].get();
+    if (Workers.size() <= 1 || best->completedRootMoves.empty())
+        return best;
+
+    Value minScore = VALUE_INFINITE;
+    for (const auto& w : Workers) {
+        if (w && w->completedDepth > 0 && !w->completedRootMoves.empty())
+            minScore = std::min(minScore, w->completedRootMoves[0].score);
+    }
+    if (minScore == VALUE_INFINITE)
+        return best;
+
+    auto vote_for = [&](Move m) {
+        int64_t v = 0;
+        for (const auto& w : Workers) {
+            if (!w || w->completedDepth <= 0 || w->completedRootMoves.empty())
+                continue;
+            if (w->completedRootMoves[0].pv[0] == m)
+                v += int64_t(w->completedRootMoves[0].score - minScore + 14) * w->completedDepth;
+        }
+        return v;
+    };
+
+    for (size_t i = 1; i < Workers.size(); ++i) {
+        Worker* cand = Workers[i].get();
+        if (!cand || cand->completedDepth <= 0 || cand->completedRootMoves.empty())
+            continue;
+
+        const Value bestScore = best->completedRootMoves[0].score;
+        const Value candScore = cand->completedRootMoves[0].score;
+
+        if (is_win(bestScore)) {
+            if (candScore > bestScore)
+                best = cand;
+        } else if (is_win(candScore)) {
+            best = cand;
+        } else if (is_loss(bestScore)) {
+            if (candScore > bestScore)
+                best = cand;
+        } else if (!is_loss(candScore)) {
+            const int64_t bestVote = vote_for(best->completedRootMoves[0].pv[0]);
+            const int64_t candVote = vote_for(cand->completedRootMoves[0].pv[0]);
+            if (candVote > bestVote
+                || (candVote == bestVote && cand->completedDepth > best->completedDepth)
+                || (candVote == bestVote && cand->completedDepth == best->completedDepth
+                    && candScore > bestScore))
+                best = cand;
+        }
+    }
+    return best;
+}
+#endif
+
 void iterative_deepening(Position* pos) {
+    const bool isMain = (worker.threadIdx == 0);
     if (worker.rootMoves.empty()) {
-        if (!worker.silent) {
+        if (isMain && !worker.silent) {
             std::cout << "info depth 0 score "
                       << UCI::value(pos->checkers() ? -VALUE_MATE : VALUE_DRAW) << std::endl;
             wait_for_output_permission();
@@ -1574,24 +1696,34 @@ void iterative_deepening(Position* pos) {
         (ss + i)->ply = i;
     ss->pv = pv;
 
-    Value                 bestValue         = -VALUE_INFINITE;
-    Value                 previousBest      = VALUE_NONE;
-    Move                  lastBestMove      = MOVE_NONE;
-    int                   lastBestMoveDepth = 0;
+    Value          bestValue         = -VALUE_INFINITE;
+    Value          previousBest      = VALUE_NONE;
+    Move           lastBestMove      = MOVE_NONE;
+    int            lastBestMoveDepth = 0;
 #ifdef CADENZA_V2_TM
-    Value                 lastMateScore     = VALUE_NONE;
-    int                   mateStreak        = 0;
+    Value          lastMateScore     = VALUE_NONE;
+    int            mateStreak        = 0;
 #endif
-    Value                 scoreHistory[3]   = {VALUE_NONE, VALUE_NONE, VALUE_NONE};
-    int                   scoreHistoryCount = 0;
-    int                   scoreHistoryNext  = 0;
-    std::vector<RootMove> completedRootMoves;
-    const RootMove        legalFallback = worker.rootMoves.front();
+    Value          scoreHistory[3]   = {VALUE_NONE, VALUE_NONE, VALUE_NONE};
+    int            scoreHistoryCount = 0;
+    int            scoreHistoryNext  = 0;
+    worker.completedRootMoves.clear();
+    const RootMove legalFallback     = worker.rootMoves.front();
 
     const int multiPV = std::min<int>(std::max(1, Search::MultiPV), int(worker.rootMoves.size()));
 
+    static constexpr int SkipSize[20]  = {1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4};
+    static constexpr int SkipPhase[20] = {0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7};
+
     while (++worker.rootDepth < MAX_PLY && !Stopped.load(std::memory_order_relaxed)
            && !(Limits.depth && worker.rootDepth > Limits.depth)) {
+
+        // Lazy SMP depth diversity for helper threads (main thread stays strictly unmodified).
+        if (!isMain && worker.rootDepth > 1) {
+            const int idx = (worker.threadIdx - 1) % 20;
+            if (((worker.rootDepth + SkipPhase[idx]) / SkipSize[idx]) % 2 == 0)
+                continue;
+        }
 
         const TimePoint iterationStartTime  = Time.elapsed();
         const uint64_t  iterationStartNodes = worker.nodes;
@@ -1606,13 +1738,14 @@ void iterative_deepening(Position* pos) {
 
             worker.selDepth = 0;
 
-            Value delta = Value(TP::AspDelta);
+            Value delta = Value(TP::AspDelta + (isMain ? 0 : (worker.threadIdx & 3) * 2));
             Value alpha = -VALUE_INFINITE;
             Value beta  = VALUE_INFINITE;
 
             if (worker.rootDepth >= 4) {
                 const Value prev = worker.rootMoves[worker.pvIdx].previousScore;
-                delta            = Value(TP::AspDelta + std::abs(prev) / 64);
+                delta            = Value(TP::AspDelta + std::abs(prev) / 64
+                                         + (isMain ? 0 : (worker.threadIdx & 3) * 2));
                 alpha            = std::max(Value(prev - delta), -VALUE_INFINITE);
                 beta             = std::min(Value(prev + delta), VALUE_INFINITE);
             }
@@ -1661,23 +1794,27 @@ void iterative_deepening(Position* pos) {
             std::stable_sort(worker.rootMoves.begin(), worker.rootMoves.begin() + worker.pvIdx + 1);
         }
 
-        if (!Stopped.load(std::memory_order_relaxed)) {
-            worker.completedDepth = worker.rootDepth;
-            completedRootMoves    = worker.rootMoves;
+        worker.atomicNodes.store(worker.nodes, std::memory_order_relaxed);
 
-            if (!worker.silent)
+        if (!Stopped.load(std::memory_order_relaxed)) {
+            worker.completedDepth     = worker.rootDepth;
+            worker.completedRootMoves = worker.rootMoves;
+
+            if (isMain && !worker.silent)
                 for (int i = 0; i < multiPV; ++i)
                     std::cout << format_pv_line(worker.rootMoves[i], worker.rootDepth,
                                                 Time.elapsed(), i)
                               << std::endl;
-        }
-        else if (multiPV == 1 && !completedRootMoves.empty() && !worker.rootMoves.empty()
-                 && worker.rootMoves[0].score > -VALUE_INFINITE
-                 && worker.rootMoves[0].pv[0] != completedRootMoves[0].pv[0]
-                 && worker.rootMoves[0].score > completedRootMoves[0].score) {
+        } else if (multiPV == 1 && !worker.completedRootMoves.empty() && !worker.rootMoves.empty()
+                   && worker.rootMoves[0].score > -VALUE_INFINITE
+                   && worker.rootMoves[0].pv[0] != worker.completedRootMoves[0].pv[0]
+                   && worker.rootMoves[0].score > worker.completedRootMoves[0].score) {
             // Preserve a strictly better move discovered before hard timeout.
-            completedRootMoves[0] = worker.rootMoves[0];
+            worker.completedRootMoves[0] = worker.rootMoves[0];
         }
+
+        if (!isMain)
+            continue;
 
 #ifdef S1A_BUGFIX
         const Move prevBestMoveForMate = lastBestMove;
@@ -1855,15 +1992,40 @@ void iterative_deepening(Position* pos) {
         previousBest = bestValue;
     }
 
+    worker.atomicNodes.store(worker.nodes, std::memory_order_relaxed);
+    if (!isMain)
+        return;
+
+#ifndef FORGE_EMBED_SPSA
+    // Stop and join all Lazy SMP helpers before choosing bestmove or printing output.
+    if (!HelperThreads.empty()) {
+        Stopped.store(true, std::memory_order_relaxed);
+        join_helpers();
+    }
+#endif
+
     if (worker.silent)
         return;
 
     wait_for_output_permission();
 
-    const RootMove& best = completedRootMoves.empty() ? legalFallback : completedRootMoves[0];
-    std::cout << "bestmove " << UCI::move(best.pv[0]);
-    if (Search::Ponder.load(std::memory_order_relaxed) && best.pv.size() > 1)
-        std::cout << " ponder " << UCI::move(best.pv[1]);
+    const RootMove* chosen = worker.completedRootMoves.empty() ? &legalFallback
+                                                               : &worker.completedRootMoves[0];
+#ifndef FORGE_EMBED_SPSA
+    if (Search::Threads > 1 && multiPV == 1 && !worker.restrictedRoot) {
+        Worker* bestW = select_best_worker();
+        if (bestW && !bestW->completedRootMoves.empty()) {
+            chosen = &bestW->completedRootMoves[0];
+            if (bestW != Workers[0].get())
+                std::cout << format_pv_line(*chosen, bestW->completedDepth, Time.elapsed(), 0)
+                          << std::endl;
+        }
+    }
+#endif
+
+    std::cout << "bestmove " << UCI::move(chosen->pv[0]);
+    if (Search::Ponder.load(std::memory_order_relaxed) && chosen->pv.size() > 1)
+        std::cout << " ponder " << UCI::move(chosen->pv[1]);
     std::cout << std::endl;
 }
 
@@ -1872,6 +2034,9 @@ void iterative_deepening(Position* pos) {
 // ---------------------------------------------------------------- public
 
 void Search::init() {
+#ifndef FORGE_EMBED_SPSA
+    ensure_workers(Search::Threads);
+#endif
     const double qBase = double(TP::LmrQuietBase) / 100.0;
     const double qDiv  = double(TP::LmrQuietDiv) / 100.0;
     const double nBase = double(TP::LmrNoisyBase) / 100.0;
@@ -1881,6 +2046,14 @@ void Search::init() {
             LMR[0][d][m] = int(1024.0 * (qBase + std::log(double(d)) * std::log(double(m)) / qDiv));
             LMR[1][d][m] = int(1024.0 * (nBase + std::log(double(d)) * std::log(double(m)) / nDiv));
         }
+}
+
+void Search::set_threads(int n) {
+    wait();
+    Search::Threads = std::clamp(n, 1, 256);
+#ifndef FORGE_EMBED_SPSA
+    ensure_workers(Search::Threads);
+#endif
 }
 
 #ifdef FORGE_TUNE
@@ -1910,11 +2083,21 @@ bool Search::set_tune_param(const std::string& name, int value) {
 void Search::clear() {
     wait();
     TT.clear();
+#ifdef FORGE_EMBED_SPSA
     worker.clear();
+#else
+    ensure_workers(Search::Threads);
+    for (auto& w : Workers)
+        if (w)
+            w->clear();
+#endif
 }
 
 void Search::start(Position& pos, const LimitsType& limits) {
     wait();
+#ifndef FORGE_EMBED_SPSA
+    ensure_workers(Search::Threads);
+#endif
     {
         std::lock_guard<std::mutex> lock(OutputMutex);
         ExplicitStop = false;
@@ -1931,27 +2114,67 @@ void Search::start(Position& pos, const LimitsType& limits) {
     Time.init(Limits, pos.side_to_move(), pos.game_ply(), Search::MoveOverhead);
 #endif
 
-    worker.nodes = worker.evalCount = 0;
-    worker.rootDepth = worker.completedDepth = worker.selDepth = worker.pvIdx = 0;
-    worker.nmpMinPly                                                          = 0;
-    worker.silent                                                             = false;
-    worker.rootMoves.clear();
-
-    size_t legalTotal = 0;
+    std::vector<RootMove> baseRootMoves;
+    size_t                legalTotal = 0;
     for (const ExtMove& m : MoveList<LEGAL>(pos)) {
         ++legalTotal;
         if (Limits.searchmoves.empty()
             || std::find(Limits.searchmoves.begin(), Limits.searchmoves.end(), Move(m))
                    != Limits.searchmoves.end())
-            worker.rootMoves.emplace_back(Move(m));
+            baseRootMoves.emplace_back(Move(m));
     }
-    worker.restrictedRoot =
-        !Limits.searchmoves.empty() && worker.rootMoves.size() < legalTotal;
+    const bool restricted = !Limits.searchmoves.empty() && baseRootMoves.size() < legalTotal;
+
+    const int nThreads = std::clamp(Search::Threads, 1, 256);
+#ifndef FORGE_EMBED_SPSA
+    for (int t = 0; t < nThreads; ++t) {
+        Worker& w        = *Workers[t];
+        w.threadIdx      = t;
+        w.nodes          = 0;
+        w.evalCount      = 0;
+        w.atomicNodes.store(0, std::memory_order_relaxed);
+        w.rootDepth      = 0;
+        w.completedDepth = 0;
+        w.selDepth       = 0;
+        w.pvIdx          = 0;
+        w.nmpMinPly      = 0;
+        w.silent         = (t != 0);
+        w.restrictedRoot = restricted;
+        w.rootMoves      = baseRootMoves;
+        w.completedRootMoves.clear();
+    }
+#endif
+
+    struct HelperPos {
+        std::vector<StateInfo> states;
+        Position               pos;
+    };
+    std::shared_ptr<std::deque<HelperPos>> helperPositions;
+    if (nThreads > 1 && !baseRootMoves.empty()) {
+        helperPositions = std::make_shared<std::deque<HelperPos>>();
+        for (int t = 1; t < nThreads; ++t) {
+            helperPositions->emplace_back();
+            pos.clone_into(helperPositions->back().pos, helperPositions->back().states);
+        }
+    }
 
     TT.new_search();
     Running.store(true, std::memory_order_relaxed);
 
-    SearchThread = std::thread([&pos] {
+    SearchThread = std::thread([&pos, nThreads, helperPositions] {
+#ifndef FORGE_EMBED_SPSA
+        HelperThreads.clear();
+        if (nThreads > 1 && helperPositions) {
+            HelperThreads.reserve(size_t(nThreads - 1));
+            for (int t = 1; t < nThreads; ++t) {
+                HelperThreads.emplace_back([helperPositions, t] {
+                    CurrentWorker = Workers[t].get();
+                    iterative_deepening(&(*helperPositions)[size_t(t - 1)].pos);
+                });
+            }
+        }
+        CurrentWorker = Workers[0].get();
+#endif
         iterative_deepening(&pos);
         Running.store(false, std::memory_order_release);
     });
@@ -1959,6 +2182,9 @@ void Search::start(Position& pos, const LimitsType& limits) {
 
 Search::BenchResult Search::search_sync(Position& pos, int maxDepth) {
     wait();
+#ifndef FORGE_EMBED_SPSA
+    ensure_workers(Search::Threads);
+#endif
     Pondering.store(false, std::memory_order_relaxed);
     StopOnPonderHit.store(false, std::memory_order_relaxed);
     Stopped.store(false, std::memory_order_relaxed);
@@ -1968,25 +2194,75 @@ Search::BenchResult Search::search_sync(Position& pos, int maxDepth) {
     Limits.depth     = maxDepth;
     Time.init(Limits, pos.side_to_move(), pos.game_ply(), 0);
 
-    worker.nodes = worker.evalCount = 0;
-    worker.rootDepth = worker.completedDepth = worker.selDepth = worker.pvIdx = 0;
-    worker.nmpMinPly                                                          = 0;
-    worker.silent                                                             = true;
-    worker.restrictedRoot                                                     = false;
-    worker.rootMoves.clear();
+    std::vector<RootMove> baseRootMoves;
     for (const ExtMove& m : MoveList<LEGAL>(pos))
-        worker.rootMoves.emplace_back(Move(m));
+        baseRootMoves.emplace_back(Move(m));
+
+    const int nThreads = std::clamp(Search::Threads, 1, 256);
+#ifndef FORGE_EMBED_SPSA
+    for (int t = 0; t < nThreads; ++t) {
+        Worker& w        = *Workers[t];
+        w.threadIdx      = t;
+        w.nodes          = 0;
+        w.evalCount      = 0;
+        w.atomicNodes.store(0, std::memory_order_relaxed);
+        w.rootDepth      = 0;
+        w.completedDepth = 0;
+        w.selDepth       = 0;
+        w.pvIdx          = 0;
+        w.nmpMinPly      = 0;
+        w.silent         = true;
+        w.restrictedRoot = false;
+        w.rootMoves      = baseRootMoves;
+        w.completedRootMoves.clear();
+    }
+
+    struct HelperPos {
+        std::vector<StateInfo> states;
+        Position               pos;
+    };
+    std::deque<HelperPos> helperPositions;
+    HelperThreads.clear();
+    if (nThreads > 1 && !baseRootMoves.empty()) {
+        for (int t = 1; t < nThreads; ++t) {
+            helperPositions.emplace_back();
+            pos.clone_into(helperPositions.back().pos, helperPositions.back().states);
+        }
+        HelperThreads.reserve(size_t(nThreads - 1));
+        for (int t = 1; t < nThreads; ++t) {
+            HelperThreads.emplace_back([&helperPositions, t] {
+                CurrentWorker = Workers[t].get();
+                iterative_deepening(&helperPositions[size_t(t - 1)].pos);
+            });
+        }
+    }
+    CurrentWorker = Workers[0].get();
+#endif
 
     TT.new_search();
     iterative_deepening(&pos);
 
     BenchResult res;
+#ifndef FORGE_EMBED_SPSA
+    Worker* chosenW = (nThreads > 1) ? select_best_worker() : Workers[0].get();
+    if (chosenW && !chosenW->completedRootMoves.empty()) {
+        res.bestMove = chosenW->completedRootMoves[0].pv[0];
+        res.score    = chosenW->completedRootMoves[0].uciScore;
+        res.depth    = chosenW->completedDepth;
+    } else if (!Workers[0]->rootMoves.empty()) {
+        res.bestMove = Workers[0]->rootMoves[0].pv[0];
+        res.score    = Workers[0]->rootMoves[0].uciScore;
+        res.depth    = Workers[0]->completedDepth;
+    }
+    res.nodes = total_nodes();
+#else
     if (!worker.rootMoves.empty()) {
         res.bestMove = worker.rootMoves[0].pv[0];
         res.score    = worker.rootMoves[0].uciScore;
     }
     res.depth = worker.completedDepth;
     res.nodes = worker.nodes;
+#endif
     return res;
 }
 
@@ -2004,6 +2280,9 @@ void Search::stop() {
 void Search::wait() {
     if (SearchThread.joinable())
         SearchThread.join();
+#ifndef FORGE_EMBED_SPSA
+    join_helpers();
+#endif
 }
 
 void Search::ponderhit() {
@@ -2017,7 +2296,13 @@ void Search::ponderhit() {
 }
 
 bool     Search::running() { return Running.load(std::memory_order_relaxed); }
-uint64_t Search::nodes_searched() { return worker.nodes; }
+uint64_t Search::nodes_searched() {
+#ifdef FORGE_EMBED_SPSA
+    return worker.nodes;
+#else
+    return total_nodes();
+#endif
+}
 
 #ifdef FORGE_EMBED_SPSA
 namespace Embed {

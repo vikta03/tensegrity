@@ -193,8 +193,9 @@ int main(int argc, char* argv[]) {
         std::string model;
 
         if (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "--version")) {
-            std::cout << "normal (Pure Classical HCE single-thread chess engine)\n"
-                      << "Usage: normal [selftest|bench [DEPTH]|perft DEPTH [FEN]]\n";
+            std::cout << "Tensegrity 4.1 (Pure Classical HCE Lazy SMP chess engine)\n"
+                      << "Author: Sserwanja Remmy Victor (Uganda)\n"
+                      << "Usage: tensegrity [selftest|bench [DEPTH [THREADS]]|perft DEPTH [FEN]]\n";
             return 0;
         }
 
@@ -213,6 +214,8 @@ int main(int argc, char* argv[]) {
                 return run_selftest() ? 0 : 1;
             if (cmd == "bench") {
                 const int depth = (argIdx + 1 < argc) ? std::stoi(argv[argIdx + 1]) : 12;
+                if (argIdx + 2 < argc)
+                    Search::set_threads(std::stoi(argv[argIdx + 2]));
                 return run_bench(depth);
             }
             if (cmd == "perft") {

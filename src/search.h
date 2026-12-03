@@ -54,6 +54,7 @@ struct RootMove {
 
 void init();
 void clear();
+void set_threads(int n);
 void start(Position& pos, const LimitsType& limits);
 void stop();
 void wait();
@@ -72,6 +73,7 @@ struct BenchResult {
 BenchResult search_sync(Position& pos, int maxDepth);
 
 // UCI-configurable options.
+extern int               Threads;
 extern int               MoveOverhead;
 extern int               MultiPV;
 extern std::atomic<bool> Ponder;

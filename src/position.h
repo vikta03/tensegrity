@@ -6,6 +6,7 @@
 
 #include <iosfwd>
 #include <string>
+#include <vector>
 
 #include "bitboard.h"
 #include "types.h"
@@ -162,6 +163,9 @@ class Position {
     // Draws
     bool is_draw(int ply) const;
     bool has_repeated() const;
+
+    // Deep copy of Position with an independent StateInfo history chain (for Lazy SMP helpers).
+    void clone_into(Position& dst, std::vector<StateInfo>& storage) const;
 
     // Debugging / verification
     bool pos_is_ok() const;

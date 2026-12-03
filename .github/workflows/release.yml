@@ -16,29 +16,32 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Linux x86-64 variants
         run: |
-          make ARCH=avxvnni     TARGET=tensegrity-linux-x64-avxvnni
-          make ARCH=avx2        TARGET=tensegrity-linux-x64-avx2-bmi2
-          make ARCH=avx2-nopext TARGET=tensegrity-linux-x64-avx2
-          make ARCH=portable    TARGET=tensegrity-linux-x64-portable
+          make ARCH=avxvnni     TARGET=tensegrity-4.1-linux-x64-avxvnni
+          make ARCH=avx2        TARGET=tensegrity-4.1-linux-x64-avx2-bmi2
+          make ARCH=avx2-nopext TARGET=tensegrity-4.1-linux-x64-avx2
+          make ARCH=portable    TARGET=tensegrity-4.1-linux-x64-portable
+          ./tensegrity-4.1-linux-x64-portable selftest
       - uses: actions/upload-artifact@v4
         with:
           name: linux-bins
-          path: tensegrity-linux-*
+          path: tensegrity-4.1-linux-*
 
   build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build Windows x86-64 variants
+      - name: Build static Windows x86-64 variants
         shell: bash
         run: |
-          g++ -std=c++20 -O3 -DNDEBUG -flto -static -pthread -march=haswell -mavxvnni -mtune=generic standalone/tensegrity.cpp -o tensegrity-win-x64-avxvnni.exe
-          g++ -std=c++20 -O3 -DNDEBUG -flto -static -pthread -march=haswell -mtune=generic standalone/tensegrity.cpp -o tensegrity-win-x64-avx2-bmi2.exe
-          g++ -std=c++20 -O3 -DNDEBUG -flto -static -pthread standalone/tensegrity.cpp -o tensegrity-win-x64-portable.exe
+          g++ -std=c++20 -O3 -DNDEBUG -flto -static -pthread -march=haswell -mavxvnni -mtune=generic standalone/tensegrity.cpp -o tensegrity-4.1-win-x64-avxvnni.exe
+          g++ -std=c++20 -O3 -DNDEBUG -flto -static -pthread -march=haswell -mtune=generic standalone/tensegrity.cpp -o tensegrity-4.1-win-x64-avx2-bmi2.exe
+          g++ -std=c++20 -O3 -DNDEBUG -flto -static -pthread -mavx2 -mpopcnt -mtune=generic standalone/tensegrity.cpp -o tensegrity-4.1-win-x64-avx2.exe
+          g++ -std=c++20 -O3 -DNDEBUG -flto -static -pthread standalone/tensegrity.cpp -o tensegrity-4.1-win-x64-portable.exe
+          ./tensegrity-4.1-win-x64-portable.exe selftest
       - uses: actions/upload-artifact@v4
         with:
           name: windows-bins
-          path: tensegrity-win-*.exe
+          path: tensegrity-4.1-win-*.exe
 
   build-macos:
     runs-on: macos-latest
@@ -47,11 +50,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build macOS ARM64 binary
         run: |
-          clang++ -std=c++20 -O3 -DNDEBUG -flto -mcpu=native -pthread standalone/tensegrity.cpp -o tensegrity-macos-arm64
+          clang++ -std=c++20 -O3 -DNDEBUG -flto -pthread standalone/tensegrity.cpp -o tensegrity-4.1-macos-arm64
+          ./tensegrity-4.1-macos-arm64 selftest
       - uses: actions/upload-artifact@v4
         with:
           name: macos-bins
-          path: tensegrity-macos-arm64
+          path: tensegrity-4.1-macos-*
 
   publish:
     needs: [build-linux, build-windows, build-macos]
