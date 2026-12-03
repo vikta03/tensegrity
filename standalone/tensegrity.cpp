@@ -76,6 +76,9 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
 #include <xmmintrin.h>
@@ -3203,7 +3206,7 @@ void init_magics(PieceType pt, Bitboard table[], Magic magics[]) {
             b = (b - m.mask) & m.mask;
         } while (b);
 
-        BitboardPRNG rng(uint64_t(seeds[rank_of(s)]));
+        BitboardPRNG rng{uint64_t(seeds[rank_of(s)])};
 
         for (int i = 0; i < size;) {
             // Require the magic to spread the top byte, a cheap prefilter that
@@ -4500,7 +4503,13 @@ bool TTEntry::save(Key k, Value v, bool pv, Bound b, int d, Move m, Value ev, ui
     return false;
 }
 
-TranspositionTable::~TranspositionTable() { std::free(table); }
+TranspositionTable::~TranspositionTable() {
+#if defined(_WIN32)
+    _aligned_free(table);
+#else
+    std::free(table);
+#endif
+}
 
 void TranspositionTable::resize(size_t mbSize) {
     const auto allocate = [&](size_t megabytes) {
@@ -4508,13 +4517,21 @@ void TranspositionTable::resize(size_t mbSize) {
         const size_t bytesPerCluster = sizeof(Cluster);
         const size_t count           = std::max<size_t>(2, (bytes / bytesPerCluster) & ~size_t(1));
         const size_t allocBytes      = ((count * sizeof(Cluster) + (2ULL << 20) - 1) & ~((2ULL << 20) - 1));
+        #if defined(_WIN32)
+        auto* replacement = static_cast<Cluster*>(_aligned_malloc(allocBytes, 64));
+#else
         auto* replacement = static_cast<Cluster*>(std::aligned_alloc(2ULL << 20, allocBytes));
+#endif
         if (!replacement)
             return false;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         madvise(replacement, allocBytes, MADV_HUGEPAGE);
 #endif
+#if defined(_WIN32)
+        _aligned_free(table);
+#else
         std::free(table);
+#endif
         table        = replacement;
         clusterCount = count;
         clear();
