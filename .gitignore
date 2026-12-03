@@ -1,0 +1,5 @@
+tensegrity
+tensegrity-verify
+tensegrity.exe
+*.o
+release-assets/
